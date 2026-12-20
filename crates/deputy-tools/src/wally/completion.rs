@@ -7,7 +7,7 @@ use async_language_server::{
     tree_sitter::Node,
     tree_sitter_utils::{ts_range_contains_lsp_position, ts_range_to_lsp_range},
 };
-use tracing::debug;
+use tracing::{debug, warn};
 
 use deputy_parser::wally;
 use deputy_versioning::Versioned;
@@ -77,6 +77,52 @@ pub async fn get_wally_completions(
         .await;
     }
 
+    // Fallback for empty segments (e.g. "", "scope/", "scope/pkg@") where
+    // sub_delimited_tri yields None or a zero-width range at the cursor.
+    let spec_range = dep.spec.range();
+    let raw_spec = doc.node_text(dep.spec);
+    if spec_range.start_point.row == spec_range.end_point.row
+        && ((raw_spec.starts_with('"') && raw_spec.ends_with('"'))
+            || (raw_spec.starts_with('\'') && raw_spec.ends_with('\'')))
+        && raw_spec.len() >= 2
+    {
+        let inner_start = spec_range.start_point.column + 1;
+        let inner_end = spec_range.end_point.column - 1;
+        let cursor_col = pos.character as usize;
+
+        if pos.line as usize == spec_range.start_point.row
+            && cursor_col >= inner_start
+            && cursor_col <= inner_end
+        {
+            let cursor_range = Range::new(pos, pos);
+            let inner_text = &raw_spec[1..raw_spec.len() - 1];
+
+            if let Some((scope_and_pkg, ver_prefix)) = inner_text.split_once('@')
+                && let Some((scope, pkg)) = scope_and_pkg.split_once('/')
+            {
+                debug!("Completing trailing version: {dep:?}");
+                return complete_version(
+                    clients,
+                    index_url,
+                    scope,
+                    pkg,
+                    ver_prefix,
+                    cursor_range,
+                )
+                .await;
+            }
+
+            if let Some((scope, pkg_prefix)) = inner_text.split_once('/') {
+                debug!("Completing trailing package: {dep:?}");
+                return complete_package(clients, index_url, scope, pkg_prefix, cursor_range)
+                    .await;
+            }
+
+            debug!("Completing empty/trailing scope: {dep:?}");
+            return complete_scope(clients, index_url, inner_text, cursor_range).await;
+        }
+    }
+
     // No completions yet - probably empty spec
     Ok(None)
 }
@@ -87,8 +133,12 @@ async fn complete_scope(
     scope: &str,
     range: Range,
 ) -> ServerResult<Option<CompletionResponse>> {
-    let Ok(package_scopes) = clients.wally.get_index_scopes(index_url).await else {
-        return Ok(None);
+    let package_scopes = match clients.wally.get_index_scopes(index_url).await {
+        Ok(scopes) => scopes,
+        Err(err) => {
+            warn!("Failed to fetch Wally index scopes: {err}");
+            return Ok(None);
+        }
     };
 
     let items = package_scopes
@@ -116,8 +166,12 @@ async fn complete_package(
     package: &str,
     range: Range,
 ) -> ServerResult<Option<CompletionResponse>> {
-    let Ok(package_names) = clients.wally.get_index_packages(index_url, author).await else {
-        return Ok(None);
+    let package_names = match clients.wally.get_index_packages(index_url, author).await {
+        Ok(packages) => packages,
+        Err(err) => {
+            warn!("Failed to fetch Wally index packages for `{author}`: {err}");
+            return Ok(None);
+        }
     };
 
     let items = package_names
