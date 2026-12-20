@@ -1,0 +1,15 @@
+name: Build Windows Binary
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p deputy
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deputy-exe
+          path: target/release/deputy.exe
